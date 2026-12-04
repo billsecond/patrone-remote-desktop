@@ -4,19 +4,28 @@ Packaged as `patrone-remote-desktop`. Each account gets one desktop, which
 you can sit down at or sign in to from Remote Desktop Connection, and it
 works the way Windows users expect:
 
-- **Each account has one desktop**, which keeps running whether or not
-  anyone is looking at it.
-- **The machine's own screen and Remote Desktop are both views of it.**
-  Signing in on the screen (the "Patrone Desktop" login session) shows it
-  there; signing in with Windows' Remote Desktop Connection shows the same
-  desktop, with the same windows, there.
-- **Whoever connects last has it.** A Remote Desktop sign-in takes the
-  machine's screen back to the login screen; signing in on the screen
-  disconnects the Remote Desktop client. Disconnecting leaves the desktop
-  running for next time; logging out ends it.
+- **Each account has one desktop**, the same one on the machine's own
+  screen and over Remote Desktop, with the same windows.
+- **On a real computer the desktop is the session on its own screen** (the
+  "Patrone Desktop" login session): a plain GNOME session on the machine's
+  own graphics, whatever they are, with nothing in between. Sitting at it,
+  Remote Desktop plays no part.
+- **A Remote Desktop sign-in takes that session over, as it is.** While the
+  client has it the machine's monitors are dark and its keyboard and mouse
+  don't answer, so nobody at the machine can watch or use it; when the
+  client goes, the screen is left locked, as Windows leaves it. With nobody
+  signed in, the session starts on the screen for the client.
+- **Whoever connects last has it.** A key or a mouse button pressed at the
+  machine takes the screen back: the client is disconnected and the screen
+  shows the lock, for the account's password.
+- **In a virtual machine the desktop runs in the background**, and keeps
+  running whether or not anyone is looking at it: the machine's screen (a
+  window on another computer) and Remote Desktop are both views of it. A
+  Remote Desktop sign-in takes the screen back to the login screen; signing
+  in on the screen disconnects the Remote Desktop client.
 - **Remote Desktop asks once, for the account's own password**, in Remote
   Desktop Connection's own dialog (NLA, as on Windows), and PAM checks it on
-  every connection. Remote sessions never lock or blank the screen.
+  every connection.
 - **Hyper-V's enhanced session** (VMConnect) shows a login screen in its
   window, and then the account's own desktop, the same one, with the
   clipboard, sound and a screen that follows the window.
@@ -67,6 +76,20 @@ session with them. A flag file, `/var/lib/patrone-remote-desktop/desktops-on`,
 says they're on: the polkit rule, the login-screen extension, the
 screen-lock autostart (`libexec/no-lock`) and the enhanced session's
 service (`ConditionPathExists`) each check it.
+
+**How the machine's own screen shows a desktop** is decided by what the
+machine is (`libexec/screen-mode`): the desktop itself on a real computer,
+a view of the background desktop in a virtual machine, whose console is a
+window on another computer and where Hyper-V's enhanced session needs the
+background desktop. An administrator can choose:
+
+```
+sudo patrone-remote-desktop screen native|viewer|auto|status
+```
+
+`native` is the desktop on the screen, `viewer` the view of a background
+desktop, and `auto` (the default) leaves it to the machine. It applies from
+each account's next sign-in.
 
 Before 0.6.0 the desktops were always on. Upgrading keeps them on where
 they're used (PatroneOS, or Remote Desktop or the enhanced session turned
@@ -150,6 +173,11 @@ screen: GDM ─▶ "Patrone Desktop" session ───┘
                console: cage + sdl-freerdp, after console.sock ─▶
                auth --console (root): prepare-session
 ```
+
+That is a virtual machine, or a real computer told to use the viewer; a
+real computer's own screen is under "A real computer's screen" below. The
+proxy, the sign-in and each account's own GNOME Remote Desktop are the same
+on both.
 
 1. **The desktop** is GDM's headless GNOME session for the account
    (`gnome-headless-session@USER.service`), served by the account's own
@@ -236,8 +264,10 @@ screen: GDM ─▶ "Patrone Desktop" session ───┘
    it, GDM falls back to the first session file by name, which is GDM's own
    `gnome-greeter` (a bare GNOME session). The same session runs the
    background desktops (`X-GDM-CanRunHeadless`): `libexec/session` runs the
-   viewer when the session has a seat, and Ubuntu's GNOME session
-   (`gnome-session --session=ubuntu`) when it has none. A `gnome.desktop`
+   viewer when the session has a seat and the screen shows desktops through
+   it, and Ubuntu's GNOME session (`gnome-session --session=ubuntu`)
+   otherwise: on a real computer's screen, and when the session has no
+   seat. A `gnome.desktop`
    from any other package is moved aside too. The package installs Patrone
    Desktop's as `/usr/share/patrone-remote-desktop/gnome.desktop`, and
    `desktops on` puts it in `/usr/share/wayland-sessions`; it also installs
@@ -384,6 +414,75 @@ screen: GDM ─▶ "Patrone Desktop" session ───┘
    socket are separate, and run as another user (`patrone-rdp`). Neither
    proxy's user can ask the other's sign-in check.
 
+### A real computer's screen
+
+```
+screen: GDM ─▶ "Patrone Desktop" session = gnome-session, on the machine's
+                 ▲                         own graphics (seat0)
+                 │ taken over, as it is
+mstsc ─▶ proxy ─▶ auth ─▶ prepare-session ─▶ guard (root): holds the keyboards
+                              │               and mice; locks when the client
+                              │               goes or a key is pressed here
+                              ├─▶ screen agent (in the session): monitors
+                              │   off, the desktop on the client's monitors
+                              └─▶ the account's GNOME Remote Desktop,
+                                  :20000+uid, on that same session
+```
+
+Where `libexec/screen-mode` says `native`, `libexec/session` runs Ubuntu's
+GNOME session on the screen, with no viewer and no background desktop, and
+`auth --screen-sign-in` has nothing to start (it ends a background desktop
+left from before, which would be in the way: GNOME runs one desktop session
+per account). A Remote Desktop sign-in takes that session over
+(`prepare-session`):
+
+1. **The session.** If the account is signed in on the screen, that session
+   is the one, locked or not. If nobody is, GDM starts it there as it does
+   for automatic login (`CreateUserDisplay`), and the login keyring opens
+   with the sign-in's password as before. If someone else is using the
+   screen (another account's session, unlocked, or another account's Remote
+   Desktop client), the answer is "busy". A machine with no screen GDM
+   could use (no graphics on seat0) gets a background desktop instead, as
+   in a virtual machine.
+2. **The guard** (`libexec/guard`, root,
+   `patrone-remote-desktop-guard@USER.service`) starts before anything is
+   unlocked. It takes an exclusive grab on every keyboard, mouse, touchpad
+   and touchscreen (`EVIOCGRAB`; power and sleep buttons are left alone),
+   new ones as they're plugged in, so the session gets no input from the
+   machine. It ends the takeover when the client's connection to the
+   account's GNOME Remote Desktop has been gone for two seconds (or none
+   arrives), or when a key or a mouse button goes down at the machine;
+   moving the mouse isn't enough. Ending it means locking the session, and
+   only then letting the devices go. The grabs go with the process, and the
+   unit locks the session again after it, however it ended.
+3. **The screen agent** (`libexec/screen-agent`,
+   `patrone-remote-desktop-agent.service` of the account's own service
+   manager) runs in the session for as long as the client has it. It
+   switches the machine's monitors off (Mutter's `PowerSaveMode`, as when
+   the screen blanks) and keeps them off, lays the desktop out on the
+   client's monitors alone (the virtual ones GNOME Remote Desktop adds, at
+   the client's size; a temporary layout, so GNOME puts the machine's own
+   back when they go), and keeps the session from going idle or to sleep.
+   When the takeover ends it makes sure the session is locked and switches
+   the monitors back on: what they show is the lock.
+4. **The client gets in** once the monitors are off: the session is brought
+   to the front and unlocked (`loginctl unlock-session`; the client's
+   password was just checked), and the account's GNOME Remote Desktop, the
+   same headless-mode one, serves it. GNOME itself lets no Remote Desktop
+   client into a locked session, which is also what drops the client when
+   someone takes the screen back.
+5. **Taking the screen back** leaves a note
+   (`/run/patrone-remote-desktop/taken-back/USER`). The proxy's plugin
+   tells the client that another connection has its session
+   (`ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION`), so Remote Desktop
+   Connection says so instead of reconnecting by itself, and
+   `prepare-session` answers "busy" for 30 seconds, renewed by each client
+   it turns away, for two minutes at most.
+
+A marker, `/run/patrone-remote-desktop/remote/USER`, says a client has the
+session; the guard removes it when the takeover ends, and the agent goes
+with it.
+
 `libexec/no-lock` runs at every GNOME login (from `/etc/xdg/autostart`). In a
 session with no seat, which is how these desktops run, it turns off GNOME's
 screen lock and blanking, after saving the account's own settings, and puts
@@ -393,12 +492,23 @@ button and Super+L still lock such a session, and Patrone's GDM unlocks it
 
 ## Things to know
 
-- **The screen goes through Remote Desktop too.** Showing the desktop on the
-  machine's own screen means encoding and decoding it locally, so video and
-  games are slower than in a plain GNOME session. Patrone's own compositor
-  will move a session between the screen and Remote Desktop without that.
+- **In a virtual machine the screen goes through Remote Desktop too.**
+  Showing the background desktop on the machine's screen means encoding and
+  decoding it locally, so video and games are slower than in a plain GNOME
+  session. A real computer's screen runs the desktop itself, at full speed.
   Removing the package brings Ubuntu's own session back to the login
   screen.
+- **On a real computer the desktop ends when the account signs out**, and
+  with the machine: there is no background desktop to keep it. A Remote
+  Desktop sign-in with nobody signed in starts the session on the screen,
+  where it stays, locked, after the client has gone.
+- **A Remote Desktop sign-in doesn't wake a sleeping computer.** Leave it
+  on (the session doesn't sleep under a client, but an idle machine with
+  nobody connected follows its power settings).
+- **While a client has a real computer's session**, its monitors are off
+  and its keyboard and mouse only take the screen back. Power buttons still
+  work. If the session was started for the client, the monitors may show
+  it for a moment before they go dark.
 - **The SAM file holds password hashes**, as Windows' own account database
   does: NLA's NTLM step can't work without the NT hash. It's root's, readable
   only by the proxy's user, and only for `remote-desktop` members. Like
@@ -422,8 +532,10 @@ button and Super+L still lock such a session, and Patrone's GDM unlocks it
   which starts the desktop, has no password, so `auth` unlocks it first. A
   keyring whose password isn't the account's still asks for it once per
   desktop. That happens if the account's password was changed outside PAM.
-- **The screen doesn't lock by itself yet.** Leaving the machine, sign out
-  of the screen's session, or connect from elsewhere.
+- **A viewer's screen doesn't lock by itself yet** (virtual machines).
+  Leaving the machine, sign out of the screen's session, or connect from
+  elsewhere. A real computer's screen locks as GNOME's settings say, and
+  whenever a Remote Desktop client has gone.
 - **Each account's GNOME Remote Desktop listens on all interfaces**, on its
   own port, because it has no setting to listen on localhost only. It only
   accepts the account's random secret.
@@ -438,7 +550,9 @@ button and Super+L still lock such a session, and Patrone's GDM unlocks it
 - **Logs:** `journalctl -u patrone-remote-desktop` (the proxy and plugin),
   `journalctl -t patrone-remote-desktop-auth` (Remote Desktop sign-ins and
   `prepare-session`), `journalctl -t patrone-remote-desktop-console` (the
-  screen's requests), `journalctl -u patrone-remote-desktop-vmconnect` (the
+  screen's requests), `journalctl -t patrone-remote-desktop-guard` and
+  `journalctl --user -t patrone-remote-desktop-agent` (a takeover of a real
+  computer's screen), `journalctl -u patrone-remote-desktop-vmconnect` (the
   enhanced session's proxy) and `journalctl -t
   patrone-remote-desktop-greeter` (its login screen).
 
@@ -459,8 +573,12 @@ helper requests it must refuse (Settings' password check among them),
 checks that Settings' helper won't run without pkexec and that each polkit
 action names it and one of its commands, runs the real proxy on the
 shipped config, and runs the polkit rule under gjs with polkit stood in
-for (`tests/polkit-rule-test.js`). Signing in for real, on the screen or
-through a client, needs the package installed.
+for (`tests/polkit-rule-test.js`). `tests/screen-test.py` covers what the
+guard and the screen agent decide (which devices are held, what takes the
+screen back, whether a client is connected, the layout for the client's
+monitors) without a machine's devices or monitors; it needs `python3-gi`.
+Signing in for real, on the screen or through a client, needs the package
+installed, and taking over a real computer's screen needs a real computer.
 
 The enhanced session is tested end to end without Hyper-V or a real
 account: FreeRDP's proxy, through its library with the plugin from the

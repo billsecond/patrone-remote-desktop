@@ -8,7 +8,8 @@
  * membership of the remote-desktop group). On success it unlocks the account's
  * login keyring with that password, then runs prepare-session, which gets the
  * account's desktop ready and answers "ok PORT SECRET"; otherwise it answers
- * "denied".
+ * "denied". prepare-session is told who's asking: "remote", "console" or
+ * "screen" (below).
  *
  * With --vmconnect it serves /run/patrone-remote-desktop/vmconnect-auth.sock,
  * which only the login screen of Hyper-V's enhanced session (the greeter, as
@@ -35,7 +36,8 @@
  * login screen, before GDM opens the screen's session, and it gets the
  * account's desktop ready then: GDM won't start a background desktop for an
  * account that already has a graphical session open, and the screen's
- * session would be one by the time its viewer asks.
+ * session would be one by the time its viewer asks. (Where the screen's
+ * session is the desktop itself, prepare-session has nothing to start.)
  *
  * With --confirm USER, root's GNOME Settings helper (libexec/settings, which
  * pkexec runs for the account using Settings) checks the account's password,
@@ -245,10 +247,10 @@ static int check(const Request* request, const char* service, int signing_in)
 	return status == PAM_SUCCESS;
 }
 
-static void prepare_session(const char* user)
+static void prepare_session(const char* user, const char* origin)
 {
 	fflush(stdout);
-	execl(PREPARE_SESSION, PREPARE_SESSION, user, (char*)NULL);
+	execl(PREPARE_SESSION, PREPARE_SESSION, user, origin, (char*)NULL);
 	fprintf(stderr, "can't run %s: %s\n", PREPARE_SESSION, strerror(errno));
 	puts("error");
 }
@@ -273,7 +275,7 @@ static int console(void)
 		return 1;
 	}
 	fprintf(stderr, "desktop for %s on this machine's screen\n", account->pw_name);
-	prepare_session(account->pw_name);
+	prepare_session(account->pw_name, "console");
 	return 1;
 }
 
@@ -467,7 +469,7 @@ static int screen_sign_in(void)
 			dup2(null, STDIN_FILENO);
 			dup2(null, STDOUT_FILENO);
 		}
-		execl(PREPARE_SESSION, PREPARE_SESSION, user, (char*)NULL);
+		execl(PREPARE_SESSION, PREPARE_SESSION, user, "screen", (char*)NULL);
 		_exit(127);
 	}
 	if (child > 0)
@@ -569,6 +571,6 @@ int main(int argc, char** argv)
 		fprintf(stderr, "signed in %s at Hyper-V's console\n", request.user);
 	else
 		fprintf(stderr, "signed in %s from %s\n", request.user, request.client);
-	prepare_session(request.user);
+	prepare_session(request.user, "remote");
 	return 1;
 }

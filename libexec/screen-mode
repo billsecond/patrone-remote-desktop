@@ -1,0 +1,24 @@
+#!/bin/sh
+# Prints how the machine's own screen shows an account's desktop:
+#
+#   native   the desktop runs on the screen itself, on the machine's own
+#            graphics, and Remote Desktop takes that same session over
+#   viewer   the desktop runs in the background and the screen shows it
+#            through a Remote Desktop viewer, as a remote client does
+#
+# An administrator's choice (patrone-remote-desktop screen native|viewer)
+# decides. Otherwise a real computer gets native, and a virtual machine keeps
+# the viewer: its console is a window on another computer, and Hyper-V's
+# enhanced session needs the background desktop.
+choice=$(cat "${PATRONE_SCREEN_MODE_FILE:-/var/lib/patrone-remote-desktop/screen}" 2> /dev/null) || choice=
+case $choice in
+    native | viewer)
+        echo "$choice"
+        exit 0
+        ;;
+esac
+if ${PATRONE_DETECT_VIRT:-systemd-detect-virt} --quiet --vm 2> /dev/null; then
+    echo viewer
+else
+    echo native
+fi

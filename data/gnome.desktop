@@ -5,10 +5,11 @@
 # "gnome" is the session GDM falls back to for
 # accounts with no valid session of their own (Ubuntu's ubuntu.desktop is
 # moved aside), so every account gets Patrone Desktop. libexec/session runs
-# the screen's viewer when the session has a seat, and the account's GNOME
-# desktop when it has none (GDM's background desktop, hence
-# X-GDM-CanRunHeadless). The desktop names are Ubuntu's session's, for its
-# settings. GDM registers the session as soon as it starts (no
+# the account's GNOME desktop on a real computer's screen, the screen's
+# viewer on a virtual machine's (libexec/screen-mode says which), and the
+# GNOME desktop when the session has no seat (GDM's background desktop,
+# hence X-GDM-CanRunHeadless). The desktop names are Ubuntu's session's, for
+# its settings. GDM registers the session as soon as it starts (no
 # X-GDM-SessionRegisters), since the viewer doesn't register itself.
 Name=Patrone Desktop
 Comment=Your desktop: the same one Remote Desktop connects to

@@ -19,6 +19,9 @@ override_dh_auto_install:
 	install -Dm755 libexec/no-lock $(libexec)/no-lock
 	install -Dm755 libexec/console $(libexec)/console
 	install -Dm755 libexec/session $(libexec)/session
+	install -Dm755 libexec/screen-mode $(libexec)/screen-mode
+	install -Dm755 libexec/guard $(libexec)/guard
+	install -Dm755 libexec/screen-agent $(libexec)/screen-agent
 	install -Dm755 libexec/settings $(libexec)/settings
 	install -Dm644 data/org.patrone.remote-desktop.policy \
 	    $(pkg)/usr/share/polkit-1/actions/org.patrone.remote-desktop.policy
@@ -47,7 +50,11 @@ override_dh_auto_install:
 	    data/patrone-remote-desktop-vmconnect.service \
 	    data/patrone-remote-desktop-greeter.socket data/patrone-remote-desktop-greeter@.service \
 	    data/patrone-remote-desktop-vmconnect-auth.socket \
-	    data/patrone-remote-desktop-vmconnect-auth@.service
+	    data/patrone-remote-desktop-vmconnect-auth@.service \
+	    data/patrone-remote-desktop-guard@.service
+	# The account's own service manager runs this one; prepare-session
+	# starts it, and nothing enables it
+	install -Dm644 -t $(pkg)/usr/lib/systemd/user data/patrone-remote-desktop-agent.service
 	install -Dm644 README.md $(pkg)/usr/share/doc/patrone-remote-desktop/README.md
 
 # The machine's own screen always works once the desktops are on, and so

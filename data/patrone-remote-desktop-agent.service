@@ -1,0 +1,20 @@
+[Unit]
+Description=Patrone Remote Desktop's hold on this machine's monitors
+# Only while a Remote Desktop client has the session on the machine's own
+# screen: prepare-session makes the marker, then starts this. Nothing
+# enables it.
+ConditionPathExists=/run/patrone-remote-desktop/remote/%u
+PartOf=graphical-session.target
+CollectMode=inactive-or-failed
+
+[Service]
+# Keeps the machine's monitors dark and the desktop on the client's own
+# (libexec/screen-agent), until the marker goes
+Type=notify
+ExecStart=/usr/libexec/patrone-remote-desktop/screen-agent
+# However it ended, the monitors come back on, with the session locked first
+ExecStopPost=-/usr/bin/busctl --user --timeout=3 call org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver Lock
+ExecStopPost=-/usr/bin/busctl --user --timeout=3 set-property org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode i 0
+WatchdogSec=30
+TimeoutStopSec=15
+SyslogIdentifier=patrone-remote-desktop-agent

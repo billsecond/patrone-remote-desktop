@@ -1,29 +1,74 @@
 #!/bin/bash
-# Gets an account's desktop ready: the one GNOME desktop session the account
-# has, which runs without a monitor and which every screen shows through
-# Remote Desktop, like a Windows session. The sign-in helper runs it as root,
-# for a Remote Desktop client once the password has been checked, or for the
-# machine's own screen (the Patrone Desktop session), with the asker on the
-# other end of stdout. It answers one line:
+# Gets an account's desktop ready. The sign-in helper runs it as root, with
+# the asker on the other end of stdout:
+#
+#   prepare-session USER [remote|console|screen]
+#
+#   remote    a Remote Desktop client, once its password has been checked
+#             (the default)
+#   console   the Patrone Desktop session's viewer on the machine's screen
+#   screen    someone signing in at the machine's login screen, before their
+#             session starts
+#
+# Where the screen shows a desktop is decided by libexec/screen-mode:
+#
+# - native (a real computer): the account's desktop is the session on the
+#   machine's own screen. A Remote Desktop client takes that same session
+#   over: it's brought to the front and unlocked, the machine's monitors go
+#   dark and its keyboard and mouse stop answering (the guard and the screen
+#   agent), and it's locked again when the client goes. With nobody signed
+#   in, GDM starts the session on the screen first, as if the account had
+#   signed in there.
+# - viewer (a virtual machine): the account's desktop runs without a monitor
+#   and every screen shows it through Remote Desktop, like a Windows session.
+#   A native machine falls back to this when it can't start a session on its
+#   screen (no graphics there).
+#
+# It answers one line:
 #
 #   ok PORT SECRET   the port of the account's own GNOME Remote Desktop, and
 #                    the random secret to sign in to it with
-#   busy             the account is signed in on the machine's screen with a
-#                    plain GNOME session (the Ubuntu session), which can't be
-#                    shared; GNOME runs one desktop session per account
+#   native           (screen only) the session about to start on the screen
+#                    is the desktop: there's nothing to connect to
+#   busy             the desktop can't be handed over now: someone else is
+#                    using the machine's screen, the person at the machine
+#                    just took it back, or (viewer) the account is signed in
+#                    on the screen with a plain GNOME session
 #   error            anything else (details in the journal)
 set -euo pipefail
 
 user=$1
+origin=${2:-remote}
 uid=$(id -u "$user")
 home=$(getent passwd "$user" | cut -d: -f6)
 port=$((20000 + uid))
 runtime=/run/user/$uid
 secrets=/var/lib/patrone-remote-desktop/secrets
 grd=$home/.local/share/gnome-remote-desktop
+state=/run/patrone-remote-desktop
+session=gnome-headless-session@$user.service
+# A Remote Desktop client's hold on the screen's own session: the marker says
+# it has one, the guard (root) keeps the machine's keyboard and mouse out and
+# ends it, and the agent (in the session) keeps the monitors dark.
+marker=$state/remote/$user
+guard=patrone-remote-desktop-guard@$user.service
+agent=patrone-remote-desktop-agent.service
+# After someone at the machine takes their screen back, a client is kept out
+# for a moment: Windows' client reconnects by itself, and would take it again.
+# The guard's note there holds when; each client turned away renews it (its
+# modification time), for two minutes at most, so someone who means to
+# connect again isn't kept out by a client that keeps trying.
+taken_back=$state/taken-back/$user
+keep_out=30
+keep_out_most=120
+gdm=(busctl call org.gnome.DisplayManager /org/gnome/DisplayManager/LocalDisplayFactory
+    org.gnome.DisplayManager.LocalDisplayFactory)
+takeover=
 
 fail() {
     echo "prepare-session: $user: $*" >&2
+    # A takeover that didn't get there gives the screen back, locked
+    [[ -z $takeover ]] || systemctl stop "$guard" || true
     echo error
     exit 1
 }
@@ -71,6 +116,95 @@ viewer_session() {
     return 1
 }
 
+sessions_of() {
+    loginctl list-sessions --no-legend | awk -v user="$1" '$3 == user { print $1 }'
+}
+
+session_is() {
+    [[ $(loginctl show-session "$1" -p "$2" --value 2> /dev/null) == "$3" ]]
+}
+
+graphical() {
+    session_is "$1" Type wayland || session_is "$1" Type x11
+}
+
+# The account's own desktop session on the machine's screen, if it has one
+seated_session() {
+    local id
+    for id in $(sessions_of "$user"); do
+        session_is "$id" Class user && graphical "$id" || continue
+        ! session_is "$id" State closing && ! session_is "$id" Seat "" || continue
+        if ! viewer_session "$id"; then
+            echo "$id"
+            return 0
+        fi
+    done
+    return 1
+}
+
+has_seated_session() {
+    seated_session > /dev/null
+}
+
+# Whether one of the account's viewers is showing its desktop on the screen
+viewer_showing() {
+    local id
+    for id in $(sessions_of "$user"); do
+        if ! session_is "$id" State closing && viewer_session "$id"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Whether someone else has the screen: another account's desktop is showing
+# there, unlocked, or a Remote Desktop client has taken another account's over
+screen_in_use() {
+    local id other
+    for id in $(loginctl list-sessions --no-legend | awk -v user="$user" '$3 != user { print $1 }'); do
+        if session_is "$id" Class user && graphical "$id" && session_is "$id" Seat seat0 &&
+            session_is "$id" Active yes && session_is "$id" LockedHint no; then
+            echo "prepare-session: $user: someone else is using this machine's screen (session $id)" >&2
+            return 0
+        fi
+    done
+    for other in "$state"/remote/*; do
+        other=${other##*/}
+        if [[ $other != "$user" && $other != "*" ]] &&
+            systemctl is-active --quiet "patrone-remote-desktop-guard@$other.service"; then
+            echo "prepare-session: $user: $other is using this machine through Remote Desktop" >&2
+            return 0
+        fi
+    done
+    return 1
+}
+
+desktop_gone() {
+    ! systemctl is-active --quiet "$session" &&
+        ! as_user systemctl --user --quiet is-active graphical-session.target 2> /dev/null
+}
+
+mode=$(/usr/libexec/patrone-remote-desktop/screen-mode)
+
+# Signing in at the machine's own screen, where the session that's about to
+# start is the desktop: nothing to get ready. A desktop still running in the
+# background (from before the machine's screen was native, or from a Remote
+# Desktop sign-in that couldn't use the screen) would be in its way, since
+# GNOME runs one desktop session per account: it ends, unless a viewer is
+# showing it or this sign-in is for one (it has no seat).
+if [[ $origin == screen && $mode == native ]]; then
+    if systemctl is-active --quiet "$session" && [[ -n ${XDG_SEAT:-} ]] && ! viewer_showing; then
+        echo "prepare-session: $user: ending the desktop in the background, for one on this machine's screen" >&2
+        systemctl stop "$session"
+        wait_for 60 desktop_gone ||
+            echo "prepare-session: $user: the desktop in the background is taking long to end" >&2
+    fi
+    if ! systemctl is-active --quiet "$session"; then
+        echo native
+        exit 0
+    fi
+fi
+
 # The secret the proxy signs in with, made once per account and readable by
 # root only. It is never the account's password.
 if [[ ! -s $secrets/$user ]]; then
@@ -100,39 +234,136 @@ grdctl=(as_user grdctl --headless rdp)
 printf '%s\n' "$secret" | "${grdctl[@]}" set-credentials "$user" 2> /dev/null
 "${grdctl[@]}" enable 2> /dev/null
 
-# The desktop session, with no monitor, unless it's running already. A
-# Patrone Desktop session on the screen is only a viewer of it; a plain GNOME
-# one is a second desktop, which GNOME can't run beside this one.
-session=gnome-headless-session@$user.service
-if ! systemctl is-active --quiet "$session"; then
-    for id in $(loginctl list-sessions --no-legend | awk -v user="$user" '$3 == user { print $1 }'); do
-        # One that's closing is no desktop, whatever is still in it: the
-        # viewer has gone from it, so it'd look like a plain GNOME session
-        [ "$(loginctl show-session "$id" -p State --value)" != closing ] || continue
-        case $(loginctl show-session "$id" -p Type --value) in
-            wayland | x11)
-                if ! viewer_session "$id"; then
-                    echo "prepare-session: $user is signed in on this machine's screen with a plain GNOME session ($id)" >&2
-                    echo busy
-                    exit 0
-                fi
-                ;;
-        esac
-    done
-    # A unit that failed before (too many restarts) won't start until reset
-    systemctl reset-failed "$session" 2> /dev/null || true
-    systemctl start "$session"
+# A Remote Desktop client, where the desktop is the session on the machine's
+# own screen: it takes that session over, unless the account's desktop is
+# already running in the background.
+native=
+sid=
+if [[ $origin == remote && $mode == native ]] && ! systemctl is-active --quiet "$session"; then
+    native=1
+    if [[ -e $taken_back ]]; then
+        now=$(date +%s)
+        renewed=$(stat -c %Y "$taken_back" 2> /dev/null) || renewed=0
+        since=$(head -c 16 "$taken_back" 2> /dev/null | tr -cd 0-9) || since=
+        if ((now - renewed < keep_out && now - ${since:-0} < keep_out_most)); then
+            echo "prepare-session: $user: someone at this machine just took its screen back" >&2
+            touch "$taken_back"
+            echo busy
+            exit 0
+        fi
+        rm -f "$taken_back"
+    fi
+    if screen_in_use; then
+        echo busy
+        exit 0
+    fi
+    sid=$(seated_session) || sid=
+    # Nobody signed in, and no screen GDM could start a session on: the
+    # desktop runs in the background instead
+    if [[ -z $sid ]] && { ! systemctl is-active --quiet gdm.service ||
+        [[ $(loginctl show-seat seat0 -p CanGraphical --value 2> /dev/null) != yes ]]; }; then
+        echo "prepare-session: $user: this machine's screen can't show a desktop; starting one in the background" >&2
+        native=
+    fi
 fi
 
-# Ready once GNOME's session target is up; give up at once if the session's
-# unit fails, rather than leave the client waiting.
-desktop_ready() {
-    if systemctl is-failed --quiet "$session"; then
-        fail "the desktop session failed to start (journalctl -u $session)"
+if [[ -n $native ]]; then
+    # A takeover that's still going (a client that reconnects, or a second
+    # one) ends first. The guard goes before the agent: it locks the desktop,
+    # and only then do the monitors come back on.
+    systemctl stop "$guard" 2> /dev/null || true
+    as_user systemctl --user stop "$agent" 2> /dev/null || true
+    systemctl reset-failed "$guard" 2> /dev/null || true
+    as_user systemctl --user reset-failed "$agent" 2> /dev/null || true
+
+    # From here on the machine's keyboard and mouse are out, before anything
+    # is unlocked or started
+    install -d -m 755 "$state/remote"
+    : > "$marker"
+    takeover=1
+    systemctl start "$guard"
+
+    if [[ -z $sid ]]; then
+        # Nobody's signed in: GDM starts the account's session on the screen,
+        # as it does for automatic login. It keeps a note of each account it
+        # did that for until it's told the display is gone, and refuses a
+        # second time; the account has no desktop now, so that note is stale.
+        "${gdm[@]}" DestroyUserDisplay s "$user" > /dev/null 2>&1 || true
+        if "${gdm[@]}" CreateUserDisplay s "$user" > /dev/null && wait_for 120 has_seated_session; then
+            sid=$(seated_session)
+        else
+            echo "prepare-session: $user: GDM didn't start a session on this machine's screen; starting the desktop in the background" >&2
+            "${gdm[@]}" DestroyUserDisplay s "$user" > /dev/null 2>&1 || true
+            systemctl stop "$guard" || true
+            takeover=
+            native=
+        fi
     fi
-    as_user systemctl --user --quiet is-active gnome-session.target
-}
+fi
+
+if [[ -n $native ]]; then
+    # The agent as early as it can run, so a session that's just starting
+    # shows as little as possible on the machine's monitors
+    as_user systemctl --user start --no-block "$agent" || true
+    # GNOME draws only on the screen's active session
+    loginctl activate "$sid"
+    for id in $(loginctl list-sessions --no-legend | awk -v user="$user" '$3 != user { print $1 }'); do
+        if session_is "$id" Class user && graphical "$id" && ! session_is "$id" Seat ""; then
+            loginctl lock-session "$id" || true
+        fi
+    done
+    desktop_ready() {
+        has_seated_session || fail "the session on this machine's screen ended"
+        as_user systemctl --user --quiet is-active gnome-session.target
+    }
+else
+    # The desktop session, with no monitor, unless it's running already. A
+    # Patrone Desktop session on the screen is only a viewer of it; a plain
+    # GNOME one is a second desktop, which GNOME can't run beside this one.
+    if ! systemctl is-active --quiet "$session"; then
+        for id in $(sessions_of "$user"); do
+            # One that's closing is no desktop, whatever is still in it: the
+            # viewer has gone from it, so it'd look like a plain GNOME session
+            ! session_is "$id" State closing || continue
+            if graphical "$id" && ! viewer_session "$id"; then
+                echo "prepare-session: $user is signed in on this machine's screen with a plain GNOME session ($id)" >&2
+                echo busy
+                exit 0
+            fi
+        done
+        # A unit that failed before (too many restarts) won't start until reset
+        systemctl reset-failed "$session" 2> /dev/null || true
+        systemctl start "$session"
+    fi
+
+    # Give up at once if the session's unit fails, rather than leave the
+    # client waiting.
+    desktop_ready() {
+        if systemctl is-failed --quiet "$session"; then
+            fail "the desktop session failed to start (journalctl -u $session)"
+        fi
+        as_user systemctl --user --quiet is-active gnome-session.target
+    }
+fi
+
+# Ready once GNOME's session target is up
 wait_for 120 desktop_ready || fail "the desktop session didn't start"
+
+if [[ -n $native ]]; then
+    # The monitors are dark once the agent is up; only then the lock goes.
+    # GNOME lets no Remote Desktop client into a locked session.
+    as_user systemctl --user start "$agent"
+    as_user systemctl --user --quiet is-active "$agent" ||
+        fail "the screen agent isn't running (journalctl --user -u $agent)"
+    unlocked() {
+        session_is "$sid" LockedHint no
+    }
+    loginctl unlock-session "$sid"
+    wait_for 20 unlocked || fail "the session on this machine's screen didn't unlock"
+fi
+
+# The headless flavour of GNOME Remote Desktop in both cases: it gives the
+# client a monitor of its own, at the client's size
 as_user systemctl --user start gnome-remote-desktop-headless.service
 wait_for 60 port_open || fail "GNOME Remote Desktop isn't listening on port $port"
 

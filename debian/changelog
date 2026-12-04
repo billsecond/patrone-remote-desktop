@@ -1,3 +1,33 @@
+patrone-remote-desktop (0.7.0) resolute; urgency=medium
+
+  * On a real computer the desktop is the session on its own screen: the
+    Patrone Desktop login session runs Ubuntu's GNOME session there, on the
+    machine's own graphics at full speed, instead of a viewer of a
+    background desktop: signing in no longer depends on the viewer's own
+    compositor (cage) starting on the machine's graphics driver, which
+    sent the sign-in back to the login screen when it didn't. Virtual
+    machines keep the background desktop and the viewer. libexec/screen-mode
+    decides, and patrone-remote-desktop screen native|viewer|auto|status
+    overrides it.
+  * A Remote Desktop sign-in takes a real computer's session over as it is,
+    or has GDM start it on the screen when nobody is signed in. While the
+    client has it, the machine's monitors are off and the desktop is on the
+    client's own (the screen agent, in the session), and the machine's
+    keyboards and mice are held (the guard, as root). When the client goes
+    the session is locked before the monitors come back on.
+  * A key or mouse button pressed at the machine takes the screen back: the
+    session locks, the client is disconnected and told another connection
+    has its session, so Remote Desktop Connection doesn't reconnect by
+    itself, and it's kept out for half a minute.
+  * A sign-in on a real computer's screen ends a background desktop left
+    from an earlier version, unless a viewer is showing it.
+  * Hyper-V's console: on a machine whose name is longer than 25
+    characters, VMConnect was told who signed in with a domain longer than
+    a client takes. The name is cut to fit.
+  * Depends on python3-gi and gir1.2-glib-2.0, for the screen agent.
+
+ -- William Daugherty <31995458+billsecond@users.noreply.github.com>  Fri, 04 Dec 2026 10:00:00 -0600
+
 patrone-remote-desktop (0.6.1) resolute; urgency=medium
 
   * Built from its own repository, billsecond/patrone-remote-desktop,

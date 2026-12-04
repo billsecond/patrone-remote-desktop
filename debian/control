@@ -5,6 +5,7 @@ Maintainer: William Daugherty <31995458+billsecond@users.noreply.github.com>
 Build-Depends: debhelper-compat (= 13),
                freerdp-proxy,
                freerdp3-dev,
+               gir1.2-glib-2.0 <!nocheck>,
                gjs,
                iproute2 <!nocheck>,
                libcairo2-dev,
@@ -14,6 +15,7 @@ Build-Depends: debhelper-compat (= 13),
                openssl <!nocheck>,
                pkgconf,
                python3,
+               python3-gi <!nocheck>,
                systemd <!nocheck>
 Standards-Version: 4.7.0
 Rules-Requires-Root: no
@@ -30,6 +32,7 @@ Depends: ${shlibs:Depends},
          freerdp-proxy,
          freerdp-sdl,
          gdm3,
+         gir1.2-glib-2.0,
          gnome-remote-desktop,
          iproute2,
          libpam-gnome-keyring,
@@ -38,15 +41,26 @@ Depends: ${shlibs:Depends},
          openssl,
          pkexec,
          python3,
+         python3-gi,
+         systemd,
          util-linux,
          xkb-data
 Description: Patrone's desktops: one per account, on the screen and remotely
- Each account has one desktop, which keeps running whether or not anyone is
- looking at it. The machine's own screen (the "Patrone Desktop" login
- session) and remote desktop clients are both views of it, and whoever
- connects last has it: a remote sign-in takes the screen back to the login
- screen, and signing in on the screen disconnects the remote client. It
- works the way users of Windows' Remote Desktop expect.
+ Each account has one desktop, the same one on the machine's own screen and
+ over Remote Desktop, and whoever connects last has it. It works the way
+ users of Windows' Remote Desktop expect.
+ .
+ On a real computer the desktop is the session on its own screen (the
+ "Patrone Desktop" login session), on its own graphics. A Remote Desktop
+ client takes that session over as it is: the machine's monitors go dark and
+ its keyboard and mouse stop answering while the client has it, and the
+ screen is left locked when the client goes. A key press at the machine
+ takes it back. With nobody signed in, the session starts on the screen for
+ the client.
+ .
+ In a virtual machine the desktop runs in the background and keeps running
+ whether or not anyone is looking at it; the screen and remote clients are
+ both views of it.
  .
  RDP clients, such as Windows' Remote Desktop Connection, sign in with the
  account's own username and password, which PAM checks on every connection.
