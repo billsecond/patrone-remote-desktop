@@ -1,0 +1,319 @@
+#!/usr/bin/python3
+"""Keeps a machine's own keyboard and mouse out of a desktop that a Remote
+Desktop client has taken over, and gives the machine back when the client
+goes.
+
+Where the account's desktop is the session on the machine's own screen
+(libexec/screen-mode says native), a Remote Desktop sign-in unlocks that
+session for the client. prepare-session starts this first, as root, as
+patrone-remote-desktop-guard@USER.service:
+
+    guard USER            holds the machine until the client is gone
+    guard --finish USER   what the unit runs after it, however it ended
+
+While it runs it holds every keyboard, mouse, touchpad and touchscreen (an
+exclusive grab on their event devices, new ones as they're plugged in), so
+nobody at the machine can use the unlocked desktop; the screen agent, in the
+session, keeps its monitors dark. It ends, locking the session before it lets
+the devices go, when:
+
+- the client's connection to the account's GNOME Remote Desktop is gone
+  (or none arrives), or
+- someone at the machine presses a key or a mouse button: they get their
+  login screen back, and the client is disconnected and kept out for a
+  moment (prepare-session reads the note left in taken-back/), as on Windows.
+
+It fails safe: the grabs go with the process, and --finish locks the session
+if this didn't get to.
+"""
+
+import errno
+import fcntl
+import os
+import pwd
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+STATE = "/run/patrone-remote-desktop"
+INPUT = "/dev/input"
+EVIOCGRAB = 0x40044590
+EVENT = struct.Struct("llHHi")  # struct input_event
+EV_KEY, EV_REL, EV_ABS = 1, 2, 3
+# A device with only these keys is a power or sleep button, not a keyboard
+POWER_KEYS = {116, 142, 143, 205}  # power, sleep, wake up, suspend
+# How long a client has to connect after its sign-in (the sign-in helper
+# waits two minutes for the desktop), and how long its connection may be
+# missing before it counts as gone
+CONNECT_SECONDS = 150
+GONE_SECONDS = 2
+LOCK_SECONDS = 3
+
+
+class Stopped(Exception):
+    """The unit is being stopped."""
+
+
+def bits(text, word=struct.calcsize("l") * 8):
+    """The bit numbers set in one of sysfs's input capability masks."""
+    found = set()
+    for index, part in enumerate(reversed(text.split())):
+        value = int(part, 16)
+        found.update(index * word + bit for bit in range(word) if value >> bit & 1)
+    return found
+
+
+def is_input(events, keys):
+    """Whether a device with these event types and keys types, points or clicks."""
+    if events & {EV_REL, EV_ABS}:
+        return True
+    return EV_KEY in events and bool(keys - POWER_KEYS)
+
+
+def pressed(data):
+    """Whether these input events hold a key or button going down."""
+    for offset in range(0, len(data) - EVENT.size + 1, EVENT.size):
+        _, _, kind, _, value = EVENT.unpack_from(data, offset)
+        if kind == EV_KEY and value == 1:
+            return True
+    return False
+
+
+def connected(port, tables=("/proc/net/tcp", "/proc/net/tcp6")):
+    """Whether a client is connected to this local TCP port."""
+    for table in tables:
+        try:
+            with open(table, encoding="ascii") as file:
+                lines = file.read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            # local address:port, and the state: 01 is established
+            if len(fields) > 3 and fields[3] == "01":
+                if int(fields[1].rsplit(":", 1)[1], 16) == port:
+                    return True
+    return False
+
+
+def notify(state):
+    """Tells systemd the unit's state (it's Type=notify, with a watchdog)."""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
+            notifier.sendto(state.encode(), address)
+    except OSError:
+        pass
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def capabilities(name, kind):
+    try:
+        with open(f"/sys/class/input/{name}/device/capabilities/{kind}", encoding="ascii") as file:
+            return bits(file.read())
+    except (OSError, ValueError):
+        return set()
+
+
+def grab_new(devices, skipped, poller):
+    """Grabs each input device that isn't held yet."""
+    try:
+        names = os.listdir(INPUT)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith("event") or name in skipped:
+            continue
+        if any(held == name for held in devices.values()):
+            continue
+        if not is_input(capabilities(name, "ev"), capabilities(name, "key")):
+            skipped.add(name)
+            continue
+        try:
+            fd = os.open(f"{INPUT}/{name}", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            continue  # just unplugged, or not ready yet: the next look tries again
+        try:
+            fcntl.ioctl(fd, EVIOCGRAB, 1)
+        except OSError as error:
+            os.close(fd)
+            if error.errno == errno.EBUSY:
+                skipped.add(name)  # something else holds it, so the desktop doesn't
+            continue
+        devices[fd] = name
+        poller.register(fd, select.POLLIN)
+
+
+def sessions(user):
+    """The account's graphical login sessions."""
+    listing = subprocess.run(
+        ["loginctl", "list-sessions", "--no-legend"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    found = []
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) > 2 and fields[2] == user:
+            kind = show(fields[0], "Type")
+            if kind in ("wayland", "x11"):
+                found.append(fields[0])
+    return found
+
+
+def show(session, name):
+    return subprocess.run(
+        ["loginctl", "show-session", session, "-p", name, "--value"],
+        capture_output=True, text=True, check=False,
+    ).stdout.strip()
+
+
+def lock(user, wait=True):
+    """Locks the account's desktop, and waits a moment for GNOME to say it has."""
+    ids = sessions(user)
+    for session in ids:
+        subprocess.run(["loginctl", "lock-session", session], check=False)
+    deadline = time.monotonic() + LOCK_SECONDS
+    while wait and time.monotonic() < deadline:
+        notify("WATCHDOG=1")
+        if all(show(session, "LockedHint") != "no" for session in ids):
+            return
+        time.sleep(0.1)
+
+
+def remove(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def disconnect(account, port):
+    """Makes sure the client is gone once the desktop is locked. GNOME drops
+    it by itself (a locked session lets no Remote Desktop client in); if it
+    hasn't, the account's GNOME Remote Desktop stops. The next sign-in
+    starts it again."""
+    deadline = time.monotonic() + LOCK_SECONDS
+    while time.monotonic() < deadline:
+        notify("WATCHDOG=1")
+        if not connected(port):
+            return
+        time.sleep(0.1)
+    runtime = f"/run/user/{account.pw_uid}"
+    try:
+        subprocess.run(
+            ["runuser", "-u", account.pw_name, "--", "env", f"XDG_RUNTIME_DIR={runtime}",
+             f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus",
+             "systemctl", "--user", "stop", "gnome-remote-desktop-headless.service"],
+            check=False, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        log(f"{account.pw_name}: GNOME Remote Desktop is slow to stop")
+
+
+def watch(port, devices, skipped, poller, marker):
+    """Returns why the takeover ended; True as the second value if someone at
+    the machine ended it."""
+    started = looked = time.monotonic()
+    seen = None  # when the client's connection was last there
+    while True:
+        notify("WATCHDOG=1")
+        for fd, flags in poller.poll(250):
+            if flags & select.POLLIN:
+                try:
+                    data = os.read(fd, EVENT.size * 64)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    data = b""
+                if pressed(data):
+                    return f"someone at this machine used its {devices[fd]}", True
+                if data:
+                    continue
+            # Unplugged
+            poller.unregister(fd)
+            os.close(fd)
+            del devices[fd]
+        now = time.monotonic()
+        if now - looked < 0.5:
+            continue
+        looked = now
+        grab_new(devices, skipped, poller)
+        if not os.path.exists(marker):
+            return "its marker is gone", False
+        if connected(port):
+            seen = now
+        elif seen is not None and now - seen >= GONE_SECONDS:
+            return "the client disconnected", False
+        elif seen is None and now - started >= CONNECT_SECONDS:
+            return "no client connected", False
+
+
+def guard(user):
+    account = pwd.getpwnam(user)
+    port = 20000 + account.pw_uid
+    marker = f"{STATE}/remote/{user}"
+    devices, skipped, poller = {}, set(), select.poll()
+
+    def stop(*_):
+        raise Stopped
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    taken_back = False
+    try:
+        grab_new(devices, skipped, poller)
+        log(f"{user}: holding {len(devices)} input devices of this machine for a Remote Desktop client")
+        notify("READY=1")
+        reason, taken_back = watch(port, devices, skipped, poller, marker)
+    except Stopped:
+        reason = "stopped"
+    # No more interruptions: lock before anything is let go
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    notify("STOPPING=1")
+    log(f"{user}: giving this machine's screen back, locked ({reason})")
+    if taken_back:
+        os.makedirs(f"{STATE}/taken-back", mode=0o755, exist_ok=True)
+        # When, for prepare-session: it renews the note while it keeps the
+        # client out, but not for ever
+        with open(f"{STATE}/taken-back/{user}", "w", encoding="ascii") as note:
+            note.write(f"{int(time.time())}\n")
+    lock(user)
+    remove(marker)
+    if taken_back:
+        disconnect(account, port)
+    return 0
+
+
+def finish(user):
+    """After the guard, however it ended: a takeover it didn't end itself
+    (it crashed, or was killed) still leaves the desktop locked."""
+    marker = f"{STATE}/remote/{user}"
+    if os.path.exists(marker):
+        lock(user, wait=False)
+        remove(marker)
+    return 0
+
+
+def main(arguments):
+    if len(arguments) == 2 and arguments[0] == "--finish":
+        return finish(arguments[1])
+    if len(arguments) == 1 and not arguments[0].startswith("-"):
+        return guard(arguments[0])
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

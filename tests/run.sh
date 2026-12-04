@@ -145,6 +145,32 @@ else
     echo "skip remember: needs an account with UID 1000 or above"
 fi
 
+# How the machine's own screen shows a desktop: an administrator's choice
+# first, then native on a real computer and the viewer in a virtual machine
+screen_mode() {
+    local test=$1 wanted=$2 choice=$3 detect=$4 got file
+    file=$(mktemp)
+    printf '%s' "$choice" > "$file"
+    got=$(PATRONE_SCREEN_MODE_FILE=$file PATRONE_DETECT_VIRT=$detect "$here/../libexec/screen-mode")
+    rm -f "$file"
+    if [[ $got == "$wanted" ]]; then
+        echo "ok   screen: $test"
+    else
+        echo "FAIL screen: $test (said \"$got\")"
+        failures=$((failures + 1))
+    fi
+}
+screen_mode "a real computer runs the desktop on its screen" native "" false
+screen_mode "a virtual machine shows it through the viewer" viewer "" true
+screen_mode "an administrator's choice of the viewer" viewer "viewer
+" false
+screen_mode "an administrator's choice of the screen itself" native native true
+screen_mode "a choice it doesn't know is no choice" native "sideways" false
+
+# The guard and the screen agent, which hold a real computer's screen while
+# a Remote Desktop client has its desktop: the parts that need no machine
+python3 "$here/screen-test.py" "$here/../libexec" || failures=$((failures + 1))
+
 # The login-screen extension, under plain gjs with GNOME Shell's modules
 # stood in for
 if command -v gjs > /dev/null; then

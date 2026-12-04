@@ -25,10 +25,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
+#include <freerdp/error.h>
 #include <freerdp/freerdp.h>
 #include <freerdp/peer.h>
 #include <freerdp/server/proxy/proxy_context.h>
@@ -41,6 +44,14 @@
 #ifndef AUTH_SOCKET
 #define AUTH_SOCKET "/run/patrone-remote-desktop/auth.sock"
 #endif
+
+/* Where the guard leaves a note, named after the account, when someone at
+ * the machine takes their screen back from a Remote Desktop client
+ * (libexec/guard). prepare-session renews it while it keeps that client out. */
+#ifndef TAKEN_BACK
+#define TAKEN_BACK "/run/patrone-remote-desktop/taken-back"
+#endif
+#define TAKEN_BACK_SECONDS 10
 
 /* Starting a desktop session can take a while on a slow machine. */
 #define AUTH_TIMEOUT_SECONDS 120
@@ -152,6 +163,38 @@ out:
 	return ok;
 }
 
+/* Tells the client that someone else has its desktop now, as Windows does
+ * when another connection takes a session: Remote Desktop Connection says so
+ * and doesn't reconnect. Told nothing, it takes a dropped connection for a
+ * network fault and reconnects by itself, which would take the screen from
+ * whoever just took it back. */
+static void tell_taken(proxyData* pdata)
+{
+	rdpRdp* rdp = pdata->ps ? pdata->ps->rdp : NULL;
+
+	if (!rdp)
+		return;
+	freerdp_set_error_info(rdp, ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION);
+	if (!freerdp_send_error_info(rdp))
+		WLog_DBG(TAG, "couldn't tell the client why it was disconnected");
+}
+
+/* Whether someone at the machine has just taken this account's screen back */
+static BOOL taken_back(const char* user)
+{
+	char path[sizeof(TAKEN_BACK) + 256];
+	struct stat note;
+
+	if (!user || !*user || user[0] == '.' || strchr(user, '/'))
+		return FALSE;
+	if ((size_t)snprintf(path, sizeof(path), "%s/%s", TAKEN_BACK, user) >= sizeof(path))
+		return FALSE;
+	if (stat(path, &note) != 0)
+		return FALSE;
+	time_t age = time(NULL) - note.st_mtime;
+	return age >= 0 && age < TAKEN_BACK_SECONDS;
+}
+
 /* Runs once the client has signed in at the protocol level: right after NLA,
  * whose credentials are in the settings now and would be cleared by the
  * client info that follows, so keep them for fetch_target. (Without NLA it
@@ -236,6 +279,9 @@ static BOOL fetch_target(proxyPlugin* plugin, proxyData* pdata, void* param)
 	{
 		/* Only the first word: a garbled answer could hold the secret. */
 		reply[strcspn(reply, " \n")] = '\0';
+		/* The desktop is someone else's for now: say so */
+		if (strcmp(reply, "busy") == 0)
+			tell_taken(pdata);
 		WLog_WARN(TAG, "refused the sign-in for %s from %s (%s)", session->user, client,
 		          strcmp(reply, "ok") == 0 ? "garbled answer from the sign-in helper" : reply);
 		explicit_bzero(reply, sizeof(reply));
@@ -275,6 +321,9 @@ static BOOL session_end(proxyPlugin* plugin, proxyData* pdata, void* param)
 	Session* session = get_session(plugin, pdata);
 	if (session)
 	{
+		/* The front connection is still open here: the proxy closes it next. */
+		if (taken_back(session->user))
+			tell_taken(pdata);
 		BOOL cleared = plugin->mgr->SetPluginData(plugin->mgr, plugin_name, pdata, NULL);
 		WINPR_UNUSED(cleared);
 		session_free(session);

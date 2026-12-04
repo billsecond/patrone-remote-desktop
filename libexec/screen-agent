@@ -1,0 +1,284 @@
+#!/usr/bin/python3
+"""Keeps a machine's own monitors dark while a Remote Desktop client has the
+desktop that runs on them.
+
+Where the account's desktop is the session on the machine's own screen
+(libexec/screen-mode says native), a Remote Desktop client takes that session
+over (libexec/prepare-session). This runs in the session for as long as the
+client has it, as patrone-remote-desktop-agent.service of the account's own
+service manager, which prepare-session starts once it has made the marker
+/run/patrone-remote-desktop/remote/USER:
+
+- The machine's monitors are switched off (as when the screen blanks), from
+  before the session is unlocked for the client until it's locked again.
+- The desktop is laid out on the client's monitors alone, the virtual ones
+  GNOME Remote Desktop adds for it, so the client isn't given the machine's
+  monitors as extra ones it can't see. GNOME puts the machine's own layout
+  back by itself when the client's monitors go.
+- The session doesn't go idle or to sleep under the client.
+
+When the marker goes (the guard, libexec/guard, removes it once the client
+has gone or someone at the machine wants their screen back, after locking
+the session), this makes sure the session is locked, switches the monitors
+back on, and ends.
+"""
+
+import os
+import signal
+import socket
+import sys
+import time
+
+from gi.repository import Gio, GLib
+
+try:
+    from gi.repository import GLibUnix
+
+    signal_add = GLibUnix.signal_add
+except ImportError:  # GLib before 2.80
+    signal_add = GLib.unix_signal_add
+
+DISPLAY_CONFIG = ("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig")
+SCREEN_SAVER = ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")
+SESSION_MANAGER = ("org.gnome.SessionManager", "/org/gnome/SessionManager")
+POWER_SAVE_ON, POWER_SAVE_OFF = 0, 3
+TEMPORARY = 1  # ApplyMonitorsConfig's method: not saved, nothing to confirm
+LOGICAL = 1  # the layout mode that places monitors by their scaled size
+SUSPEND, IDLE = 4, 8  # what the session manager is asked to hold off
+LOCK_SECONDS = 3
+
+
+def remote_only(state, physical=()):
+    """The layout that shows the desktop on the client's monitors alone.
+
+    state is what Mutter's GetCurrentState returns. Returns what its
+    ApplyMonitorsConfig takes, the logical monitors and the properties, or
+    None when there's nothing to change: no client monitor, or the
+    machine's own are out of the layout already. Connectors named in
+    physical count as the machine's own whatever they're called (the tests).
+    """
+    _, monitors, logical, properties = state
+
+    def virtual(connector):
+        return connector.startswith("Meta-") and connector not in physical
+
+    modes = {}
+    for spec, available, _ in monitors:
+        mode = (
+            [mode for mode in available if mode[6].get("is-current")]
+            or [mode for mode in available if mode[6].get("is-preferred")]
+            or available
+        )
+        if mode:
+            modes[spec[0]] = mode[0]
+    remote = [connector for connector in modes if virtual(connector)]
+    shown = [member[0] for entry in logical for member in entry[5]]
+    if not remote:
+        return None
+    if all(virtual(connector) for connector in shown) and all(c in shown for c in remote):
+        return None
+
+    kept = []
+    for _, _, scale, transform, primary, members, _ in sorted(logical, key=lambda entry: entry[:2]):
+        members = [member[0] for member in members if member[0] in remote]
+        if members:
+            kept.append([scale, transform, primary, members])
+    for connector in remote:
+        if connector not in shown:
+            kept.append([modes[connector][4], 0, False, [connector]])
+    if not any(entry[2] for entry in kept):
+        kept[0][2] = True
+
+    # Side by side from the left, in the order they were in: GNOME takes no
+    # layout with gaps in it
+    layout_mode = properties.get("layout-mode", LOGICAL)
+    layout, x = [], 0
+    for scale, transform, primary, members in kept:
+        _, width, height = modes[members[0]][:3]
+        if transform % 2:
+            width, height = height, width  # turned on its side
+        if layout_mode == LOGICAL:
+            width = int(width / scale + 0.5)
+        layout.append((x, 0, scale, transform, primary, [(c, modes[c][0], {}) for c in members]))
+        x += width
+    wanted = {}
+    if properties.get("supports-changing-layout-mode"):
+        wanted["layout-mode"] = GLib.Variant("u", layout_mode)
+    return layout, wanted
+
+
+def notify(state):
+    """Tells systemd the unit's state (it's Type=notify, with a watchdog)."""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
+            notifier.sendto(state.encode(), address)
+    except OSError:
+        pass
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+class Agent:
+    def __init__(self, marker, physical):
+        self.marker = marker
+        self.physical = physical
+        self.loop = GLib.MainLoop()
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.mutter = False  # whether GNOME's compositor is on the bus
+        self.ready = False
+        self.refused = None  # the state GNOME refused a layout for
+        self.held = False  # asked the session not to go idle
+        self.unheld = False  # couldn't, and said so
+
+    def call(self, service, interface, method, arguments=None, reply=None):
+        name, path = service
+        result = self.bus.call_sync(
+            name, path, interface, method, arguments,
+            GLib.VariantType(reply) if reply else None,
+            Gio.DBusCallFlags.NONE, 5000, None,
+        )
+        return result.unpack() if result is not None else None
+
+    # The monitors' power, which GNOME calls PowerSaveMode
+
+    def power(self):
+        return self.call(
+            DISPLAY_CONFIG, "org.freedesktop.DBus.Properties", "Get",
+            GLib.Variant("(ss)", (DISPLAY_CONFIG[0], "PowerSaveMode")), "(v)",
+        )[0]
+
+    def set_power(self, mode):
+        """Switches the machine's monitors on or off. A session with none to
+        switch (GNOME says -1) has nothing to hide."""
+        try:
+            current = self.power()
+            if current in (mode, -1):
+                return
+            self.call(
+                DISPLAY_CONFIG, "org.freedesktop.DBus.Properties", "Set",
+                GLib.Variant("(ssv)", (DISPLAY_CONFIG[0], "PowerSaveMode", GLib.Variant("i", mode))),
+            )
+        except GLib.Error as error:
+            log(f"can't switch this machine's monitors {'on' if mode == POWER_SAVE_ON else 'off'}: {error.message}")
+
+    # The lock
+
+    def locked(self):
+        return self.call(SCREEN_SAVER, SCREEN_SAVER[0], "GetActive", None, "(b)")[0]
+
+    def lock(self):
+        """Locks the session unless it's locked, and waits a moment for it."""
+        try:
+            if self.locked():
+                return
+            self.call(SCREEN_SAVER, SCREEN_SAVER[0], "Lock")
+            deadline = time.monotonic() + LOCK_SECONDS
+            while not self.locked() and time.monotonic() < deadline:
+                time.sleep(0.1)
+        except GLib.Error as error:
+            log(f"can't lock the session: {error.message}")
+
+    def hold(self):
+        """Asks the session not to blank, lock or sleep for being idle: the
+        client is using it. The session manager forgets it when this ends."""
+        if self.held:
+            return
+        try:
+            self.call(
+                SESSION_MANAGER, SESSION_MANAGER[0], "Inhibit",
+                GLib.Variant("(susu)", ("patrone-remote-desktop", 0,
+                                        "A Remote Desktop client is using this desktop",
+                                        SUSPEND | IDLE)),
+                "(u)",
+            )
+            self.held = True
+        except GLib.Error as error:
+            if not self.unheld:
+                log(f"can't keep the session from going idle: {error.message}")
+            self.unheld = True  # said once; the next look tries again
+
+    def evaluate(self, *_):
+        """Puts things the way they should be now; called whenever something
+        changed, and every second."""
+        notify("WATCHDOG=1")
+        if not os.path.exists(self.marker):
+            self.loop.quit()
+            return GLib.SOURCE_REMOVE
+        if not self.mutter:
+            return GLib.SOURCE_CONTINUE
+        self.set_power(POWER_SAVE_OFF)
+        try:
+            state = self.call(DISPLAY_CONFIG, DISPLAY_CONFIG[0], "GetCurrentState")
+            wanted = remote_only(state, self.physical)
+            if wanted and state != self.refused:
+                try:
+                    self.call(
+                        DISPLAY_CONFIG, DISPLAY_CONFIG[0], "ApplyMonitorsConfig",
+                        GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (state[0], TEMPORARY, *wanted)),
+                    )
+                    log("the desktop is on the Remote Desktop client's monitors alone")
+                except GLib.Error as error:
+                    # The monitors stay off all the same
+                    log(f"GNOME didn't take the layout for the client's monitors: {error.message}")
+                    self.refused = state
+        except GLib.Error as error:
+            log(f"can't read the monitors' layout: {error.message}")
+        self.hold()
+        if not self.ready:
+            self.ready = True
+            notify("READY=1")
+        return GLib.SOURCE_CONTINUE
+
+    def appeared(self, *_):
+        self.mutter = True
+        self.evaluate()
+
+    def vanished(self, *_):
+        self.mutter = False
+
+    def stop(self, *_):
+        self.loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    def run(self):
+        for name in ("MonitorsChanged", "PropertiesChanged"):
+            self.bus.signal_subscribe(
+                DISPLAY_CONFIG[0], None, name, DISPLAY_CONFIG[1], None,
+                Gio.DBusSignalFlags.NONE, self.evaluate,
+            )
+        Gio.bus_watch_name_on_connection(
+            self.bus, DISPLAY_CONFIG[0], Gio.BusNameWatcherFlags.NONE, self.appeared, self.vanished
+        )
+        GLib.timeout_add_seconds(1, self.evaluate)
+        for number in (signal.SIGTERM, signal.SIGINT):
+            signal_add(GLib.PRIORITY_HIGH, number, self.stop)
+        try:
+            self.loop.run()
+        finally:
+            # Never lit while unlocked: the guard has locked the session
+            # before it removed the marker, but make sure
+            notify("STOPPING=1")
+            if self.mutter:
+                self.lock()
+                self.set_power(POWER_SAVE_ON)
+            if not self.ready:
+                notify("READY=1")
+
+
+def main():
+    user = GLib.get_user_name()
+    marker = os.environ.get("PATRONE_SCREEN_AGENT_MARKER", f"/run/patrone-remote-desktop/remote/{user}")
+    physical = tuple(filter(None, os.environ.get("PATRONE_SCREEN_AGENT_PHYSICAL", "").split(",")))
+    Agent(marker, physical).run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,16 @@
+[Unit]
+Description=Patrone Remote Desktop's hold on this machine's screen, for %i
+CollectMode=inactive-or-failed
+
+[Service]
+# Root: it holds the machine's keyboards and mice while a Remote Desktop
+# client has %i's desktop, and locks that desktop when the client goes or
+# someone at the machine wants it back (libexec/guard). prepare-session
+# starts it; nothing enables it.
+Type=notify
+ExecStart=/usr/libexec/patrone-remote-desktop/guard %i
+# However it ended, the desktop is locked
+ExecStopPost=/usr/libexec/patrone-remote-desktop/guard --finish %i
+WatchdogSec=30
+TimeoutStopSec=15
+SyslogIdentifier=patrone-remote-desktop-guard

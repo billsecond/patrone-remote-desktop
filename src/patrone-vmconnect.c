@@ -49,6 +49,8 @@
 #define DEFAULT_GREETER "/run/patrone-remote-desktop/greeter.sock"
 #define USER_MAX 32
 #define SECRET_MAX 128
+/* The longest domain a logon notice carries, in characters */
+#define LOGON_DOMAIN_MAX 25
 
 static const char plugin_name[] = "patrone-vmconnect";
 static const char plugin_desc[] =
@@ -179,6 +181,9 @@ static void tell_signed_in(proxyData* pdata, Session* session)
 	session->told_signed_in = TRUE;
 	if (gethostname(host, sizeof(host) - 1) != 0)
 		host[0] = '\0';
+	/* A client takes no more than 52 bytes of domain, its ending included:
+	 * 25 characters. A longer host name is cut, not refused. */
+	host[LOGON_DOMAIN_MAX] = '\0';
 	info.sessionId = 1;
 	info.username = session->user;
 	info.domain = host;

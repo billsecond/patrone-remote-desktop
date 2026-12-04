@@ -16,6 +16,19 @@
 #                                    PatroneOS from the start; elsewhere off,
 #                                    so installing this package changes
 #                                    nothing until Remote Desktop is turned on
+#   patrone-remote-desktop screen native|viewer|auto|status
+#                                    how this machine's own screen shows an
+#                                    account's desktop. native: the desktop
+#                                    runs on the screen, on the machine's own
+#                                    graphics, and a Remote Desktop client
+#                                    takes that same session over (the
+#                                    monitors go dark and the keyboard and
+#                                    mouse stop answering until it's gone;
+#                                    the screen is left locked). viewer: the
+#                                    desktop runs in the background and the
+#                                    screen shows it as a remote client does.
+#                                    auto, the default: native on a real
+#                                    computer, viewer in a virtual machine
 #   patrone-remote-desktop rdp-file [HOST] > NAME.rdp
 #                                    a Remote Desktop Connection file for this
 #                                    computer, to double-click on Windows
@@ -35,6 +48,9 @@ flag=/var/lib/patrone-remote-desktop/desktops-on
 # An administrator turned them off by hand: PatroneOS's desktop arriving or
 # updating doesn't turn them on again (postinst)
 off_by_hand=/var/lib/patrone-remote-desktop/desktops-off
+# An administrator's choice of how the screen shows a desktop, for
+# libexec/screen-mode: "native" or "viewer". No file: it decides
+screen_choice=/var/lib/patrone-remote-desktop/screen
 sessions=/usr/share/wayland-sessions
 session_file=/usr/share/patrone-remote-desktop/gnome.desktop
 headless_dropin=/etc/systemd/system/gnome-headless-session@.service.d/patrone-static-user.conf
@@ -127,7 +143,42 @@ desktops_status() {
     fi
 }
 
+screen_status() {
+    local how="by itself"
+    [[ ! -s $screen_choice ]] || how="set by hand"
+    if [[ $(/usr/libexec/patrone-remote-desktop/screen-mode) == native ]]; then
+        echo "This machine's screen runs the desktop itself, and Remote Desktop takes it over ($how)."
+    else
+        echo "This machine's screen shows the desktop as a remote client does ($how)."
+    fi
+}
+
 case ${1:-} in
+    screen)
+        case ${2:-} in
+            native | viewer)
+                need_root
+                install -d -m 755 "$(dirname "$screen_choice")"
+                echo "$2" > "$screen_choice"
+                chmod 644 "$screen_choice"
+                screen_status
+                echo "It applies from each account's next sign-in (restart the computer)."
+                ;;
+            auto)
+                need_root
+                rm -f "$screen_choice"
+                screen_status
+                echo "It applies from each account's next sign-in (restart the computer)."
+                ;;
+            status | "")
+                screen_status
+                ;;
+            *)
+                echo "Usage: patrone-remote-desktop screen native|viewer|auto|status" >&2
+                exit 1
+                ;;
+        esac
+        ;;
     desktops)
         case ${2:-} in
             on)
@@ -199,6 +250,7 @@ case ${1:-} in
         fi
         echo "Who may sign in (the remote-desktop group): $(members)"
         desktops_status
+        [[ ! -e $flag ]] || screen_status
         ;;
     rdp-file)
         # Plain Remote Desktop Connection works; the file only fills in the
@@ -215,7 +267,7 @@ case ${1:-} in
             "audiomode:i:0"
         ;;
     *)
-        echo "Usage: patrone-remote-desktop enable|disable|status|desktops on|off|status|rdp-file [HOST]" >&2
+        echo "Usage: patrone-remote-desktop enable|disable|status|desktops on|off|status|screen native|viewer|auto|status|rdp-file [HOST]" >&2
         exit 1
         ;;
 esac
